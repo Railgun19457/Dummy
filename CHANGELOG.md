@@ -1,5 +1,13 @@
 # 更新日志
 
+## 0.5.4 - 2026-11-29
+
+### 兼容性
+
+- 适配 Paper 26.3：新增 `Paper263NmsCompatibility`，通过反射构造 26.3 的 6 参数 `ServerboundAcceptTeleportationPacket` record；兼容层探测改为按实际类签名能力匹配，保持单 Jar 兼容 Paper 1.21.11 / 26.1.2 / 26.2 / 26.3。
+- 修复 Paper 26.3 中 `handleAcceptTeleportPacket` 新增位移校验与假人空 `tick()` 冲突的问题：在确认传送前后调用 `resetPosition()` 并过滤已移除实体，避免长距离传送误触发 `moved too quickly` 或回弹。
+- 更新中英文 README 已验证 Paper 版本列表，补充 `26.3`。
+
 ## 0.5.3 - 2026-11-10
 
 ### 新增

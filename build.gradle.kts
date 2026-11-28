@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "dev.dummy"
-version = "0.5.3"
+version = "0.5.4"
 
 java {
     toolchain.languageVersion.set(JavaLanguageVersion.of(21))

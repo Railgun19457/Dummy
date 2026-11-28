@@ -8,7 +8,6 @@ import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
-import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
@@ -102,7 +101,13 @@ public final class DummyServerGamePacketListener extends ServerGamePacketListene
 
     private void handlePositionPacket(ClientboundPlayerPositionPacket packet) {
         runOnMain(() -> {
-            handleAcceptTeleportPacket(new ServerboundAcceptTeleportationPacket(packet.id()));
+            if (this.player.isRemoved()) {
+                return;
+            }
+            // Paper 26.3+ runs movement validation inside handleAcceptTeleportPacket.
+            // Sync firstGood/lastGood to the teleport destination first because tick() is a no-op.
+            resetPosition();
+            handleAcceptTeleportPacket(nmsCompatibility.createAcceptTeleportationPacket(packet, this.player));
             resetPosition();
         });
     }
