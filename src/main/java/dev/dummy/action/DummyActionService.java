@@ -855,7 +855,11 @@ public final class DummyActionService {
 
     private void dropInDirection(Player player, ItemStack item, Vector velocity) {
         Location dropLocation = player.getEyeLocation().subtract(0.0D, 0.3D, 0.0D);
-        player.getWorld().dropItem(dropLocation, item, dropped -> dropped.setVelocity(velocity.clone()));
+        player.getWorld().dropItem(dropLocation, item, dropped -> {
+            dropped.setVelocity(velocity.clone());
+            dropped.setPickupDelay(40);
+            dropped.setThrower(player.getUniqueId());
+        });
     }
 
     private Material parseMaterial(String raw, String errorKey) {
