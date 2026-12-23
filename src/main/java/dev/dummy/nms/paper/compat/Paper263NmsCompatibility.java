@@ -14,7 +14,7 @@ final class Paper263NmsCompatibility extends Paper2612NmsCompatibility {
 
     @Override
     public String name() {
-        return "Paper 26.3";
+        return "Paper 26.3 / 26.4";
     }
 
     @Override
