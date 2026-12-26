@@ -5,6 +5,7 @@ import dev.dummy.dummy.DummyInstance;
 import dev.dummy.dummy.DummyManager;
 import dev.dummy.i18n.LocalizedException;
 import io.papermc.paper.entity.LookAnchor;
+import io.papermc.paper.event.player.PlayerTradeEvent;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -62,6 +63,8 @@ public final class DummyActionService {
     private static final double ATTACK_RANGE = 4.0D;
     private static final double TRADE_RANGE = 5.0D;
     private static final double LOOK_ENTITY_RANGE = 8.0D;
+    private static final int MAX_BATCH_ITERATIONS = 256;
+    private static final int[] VILLAGER_LEVEL_XP_THRESHOLDS = {0, 10, 70, 150, 250};
     private static final int LOCK_OBSCURED_TIMEOUT_TICKS = 40;
     private static final float LOOK_ENTITY_MAX_YAW_STEP = 18.0F;
     private static final float LOOK_ENTITY_MAX_PITCH_STEP = 12.0F;
@@ -633,15 +636,18 @@ public final class DummyActionService {
         while (crafted < request.maxCount()) {
             CraftRecipeEntry matched = null;
             ItemStack[] matchedContents = null;
+            List<ItemStack> matchedRemainderOverflow = null;
             for (CraftRecipeEntry entry : recipes) {
                 if (entry.needsTable() && !hasTable) {
                     skippedForTable = true;
                     continue;
                 }
                 ItemStack[] simulated = cloneStorageContents(inventory);
-                if (!consumeChoices(simulated, entry.choices())) {
+                List<ItemStack> remainders = consumeChoicesWithRemainders(simulated, entry.choices());
+                if (remainders == null) {
                     continue;
                 }
+                List<ItemStack> remainderOverflow = addItemsToContents(simulated, remainders);
                 if (!request.dropResult() && !entry.result().isEmpty() && !canFitItem(simulated, entry.result())) {
                     if (crafted == 0) {
                         throw new LocalizedException("error.inventory-full");
@@ -651,6 +657,7 @@ public final class DummyActionService {
                 }
                 matched = entry;
                 matchedContents = simulated;
+                matchedRemainderOverflow = remainderOverflow;
                 break;
             }
             if (matched == null) {
@@ -662,7 +669,7 @@ public final class DummyActionService {
                 }
                 break;
             }
-            commitRecipeResult(player, inventory, matchedContents, matched.result(), request.dropResult());
+            commitRecipeResult(player, inventory, matchedContents, matched.result(), matchedRemainderOverflow, request.dropResult());
             crafted++;
         }
         if (crafted > 0) {
@@ -691,11 +698,14 @@ public final class DummyActionService {
         while (crafted < request.maxCount()) {
             StonecuttingRecipe matched = null;
             ItemStack[] matchedContents = null;
+            List<ItemStack> matchedRemainderOverflow = null;
             for (StonecuttingRecipe entry : recipes) {
                 ItemStack[] simulated = cloneStorageContents(inventory);
-                if (!consumeChoices(simulated, List.of(entry.getInputChoice()))) {
+                List<ItemStack> remainders = consumeChoicesWithRemainders(simulated, List.of(entry.getInputChoice()));
+                if (remainders == null) {
                     continue;
                 }
+                List<ItemStack> remainderOverflow = addItemsToContents(simulated, remainders);
                 if (!request.dropResult() && !entry.getResult().isEmpty() && !canFitItem(simulated, entry.getResult())) {
                     if (crafted == 0) {
                         throw new LocalizedException("error.inventory-full");
@@ -705,6 +715,7 @@ public final class DummyActionService {
                 }
                 matched = entry;
                 matchedContents = simulated;
+                matchedRemainderOverflow = remainderOverflow;
                 break;
             }
             if (matched == null) {
@@ -713,7 +724,7 @@ public final class DummyActionService {
                 }
                 break;
             }
-            commitRecipeResult(player, inventory, matchedContents, matched.getResult(), request.dropResult());
+            commitRecipeResult(player, inventory, matchedContents, matched.getResult(), matchedRemainderOverflow, request.dropResult());
             crafted++;
         }
         if (crafted > 0) {
@@ -735,13 +746,13 @@ public final class DummyActionService {
                 if (amountSet) {
                     throw new LocalizedException(usageErrorKey);
                 }
-                maxCount = Integer.MAX_VALUE;
+                maxCount = MAX_BATCH_ITERATIONS;
                 amountSet = true;
             } else if (isInteger(arg)) {
                 if (amountSet) {
                     throw new LocalizedException(usageErrorKey);
                 }
-                maxCount = parsePositiveInt(arg);
+                maxCount = Math.min(parsePositiveInt(arg), MAX_BATCH_ITERATIONS);
                 amountSet = true;
             } else if (result == null) {
                 result = parseMaterial(arg, "error.invalid-item");
@@ -782,31 +793,144 @@ public final class DummyActionService {
         return choices;
     }
 
-    private boolean consumeChoices(ItemStack[] contents, List<RecipeChoice> choices) {
+    private List<ItemStack> consumeChoicesWithRemainders(ItemStack[] contents, List<RecipeChoice> choices) {
+        List<RecipeChoice> orderedChoices = new ArrayList<>();
         for (RecipeChoice choice : choices) {
-            if (choice == null) {
-                continue;
-            }
-            boolean consumed = false;
-            for (int i = 0; i < contents.length; i++) {
-                ItemStack slot = contents[i];
-                if (slot == null || slot.isEmpty() || !choice.test(slot)) {
-                    continue;
-                }
-                int left = slot.getAmount() - 1;
-                contents[i] = left <= 0 ? null : slot.asQuantity(left);
-                consumed = true;
-                break;
-            }
-            if (!consumed) {
-                return false;
+            if (choice != null) {
+                orderedChoices.add(choice);
             }
         }
-        return true;
+        if (orderedChoices.isEmpty()) {
+            return List.of();
+        }
+
+        int[] matchCounts = new int[orderedChoices.size()];
+        Integer[] order = new Integer[orderedChoices.size()];
+        for (int i = 0; i < orderedChoices.size(); i++) {
+            order[i] = i;
+            int distinctMatches = 0;
+            List<ItemStack> seen = new ArrayList<>();
+            for (ItemStack slot : contents) {
+                if (slot == null || slot.isEmpty() || !orderedChoices.get(i).test(slot)) {
+                    continue;
+                }
+                if (!containsSimilar(seen, slot)) {
+                    seen.add(slot);
+                    distinctMatches++;
+                }
+            }
+            if (distinctMatches == 0) {
+                return null;
+            }
+            matchCounts[i] = distinctMatches;
+        }
+        Arrays.sort(order, (a, b) -> Integer.compare(matchCounts[a], matchCounts[b]));
+
+        List<RecipeChoice> sortedChoices = new ArrayList<>(orderedChoices.size());
+        for (int idx : order) {
+            sortedChoices.add(orderedChoices.get(idx));
+        }
+
+        int[] assignedSlots = new int[sortedChoices.size()];
+        if (!matchChoicesBacktrack(contents, sortedChoices, 0, assignedSlots)) {
+            return null;
+        }
+
+        List<ItemStack> remainders = new ArrayList<>();
+        for (int slotIndex : assignedSlots) {
+            ItemStack slot = contents[slotIndex];
+            Material remainingMaterial = slot.getType().getCraftingRemainingItem();
+            if (remainingMaterial != null && !remainingMaterial.isAir()) {
+                remainders.add(new ItemStack(remainingMaterial, 1));
+            }
+            int left = slot.getAmount() - 1;
+            contents[slotIndex] = left <= 0 ? null : slot.asQuantity(left);
+        }
+        return remainders;
     }
 
-    private void commitRecipeResult(Player player, PlayerInventory inventory, ItemStack[] contents, ItemStack result, boolean dropResult) {
+    private boolean matchChoicesBacktrack(ItemStack[] contents, List<RecipeChoice> choices, int depth, int[] assignedSlots) {
+        if (depth >= choices.size()) {
+            return true;
+        }
+        RecipeChoice choice = choices.get(depth);
+        List<ItemStack> tried = new ArrayList<>();
+        for (int i = 0; i < contents.length; i++) {
+            ItemStack slot = contents[i];
+            if (slot == null || slot.isEmpty() || !choice.test(slot)) {
+                continue;
+            }
+            if (containsSimilar(tried, slot)) {
+                continue;
+            }
+            tried.add(slot);
+            ItemStack original = slot;
+            contents[i] = original.getAmount() <= 1 ? null : original.asQuantity(original.getAmount() - 1);
+            assignedSlots[depth] = i;
+            if (matchChoicesBacktrack(contents, choices, depth + 1, assignedSlots)) {
+                contents[i] = original;
+                return true;
+            }
+            contents[i] = original;
+        }
+        return false;
+    }
+
+    private boolean containsSimilar(List<ItemStack> items, ItemStack candidate) {
+        for (ItemStack existing : items) {
+            if (existing.isSimilar(candidate)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private List<ItemStack> addItemsToContents(ItemStack[] contents, List<ItemStack> items) {
+        List<ItemStack> overflow = new ArrayList<>();
+        for (ItemStack raw : items) {
+            if (raw == null || raw.isEmpty()) {
+                continue;
+            }
+            ItemStack remaining = raw.clone();
+            int maxStack = Math.max(1, remaining.getMaxStackSize());
+            for (int i = 0; i < contents.length && remaining.getAmount() > 0; i++) {
+                ItemStack slot = contents[i];
+                if (slot == null || slot.isEmpty() || !slot.isSimilar(remaining) || slot.getAmount() >= maxStack) {
+                    continue;
+                }
+                int add = Math.min(remaining.getAmount(), maxStack - slot.getAmount());
+                contents[i] = slot.asQuantity(slot.getAmount() + add);
+                remaining.setAmount(remaining.getAmount() - add);
+            }
+            for (int i = 0; i < contents.length && remaining.getAmount() > 0; i++) {
+                if (contents[i] != null && !contents[i].isEmpty()) {
+                    continue;
+                }
+                int add = Math.min(remaining.getAmount(), maxStack);
+                contents[i] = remaining.asQuantity(add);
+                remaining.setAmount(remaining.getAmount() - add);
+            }
+            if (remaining.getAmount() > 0) {
+                overflow.add(remaining);
+            }
+        }
+        return overflow;
+    }
+
+    private void commitRecipeResult(
+            Player player,
+            PlayerInventory inventory,
+            ItemStack[] contents,
+            ItemStack result,
+            List<ItemStack> remainderOverflow,
+            boolean dropResult
+    ) {
         inventory.setStorageContents(contents);
+        if (remainderOverflow != null) {
+            for (ItemStack leftover : remainderOverflow) {
+                player.getWorld().dropItemNaturally(player.getLocation(), leftover);
+            }
+        }
         if (result == null || result.isEmpty()) {
             return;
         }
@@ -891,14 +1015,14 @@ public final class DummyActionService {
                 if (amountSet) {
                     throw new LocalizedException("error.trade-arguments");
                 }
-                maxTrades = Integer.MAX_VALUE;
+                maxTrades = MAX_BATCH_ITERATIONS;
                 amountSet = true;
             } else if (isInteger(arg)) {
                 int value = parsePositiveInt(arg);
                 if (recipeSlot == null && lockedMaterial == null && !amountSet) {
                     recipeSlot = value;
                 } else if (!amountSet) {
-                    maxTrades = value;
+                    maxTrades = Math.min(value, MAX_BATCH_ITERATIONS);
                     amountSet = true;
                 } else {
                     throw new LocalizedException("error.trade-arguments");
@@ -923,6 +1047,9 @@ public final class DummyActionService {
         PlayerInventory inventory = player.getInventory();
         int traded = 0;
         while (traded < maxTrades) {
+            if (recipeIndex < 0 || recipeIndex >= target.getRecipeCount()) {
+                break;
+            }
             if (recipeSlot == null && lockedMaterial != null) {
                 MerchantRecipe current = target.getRecipe(recipeIndex);
                 if (current.getUses() >= current.getMaxUses()) {
@@ -967,6 +1094,37 @@ public final class DummyActionService {
                 break;
             }
 
+            PlayerTradeEvent tradeEvent = new PlayerTradeEvent(
+                    player,
+                    target,
+                    recipe,
+                    recipe.hasExperienceReward(),
+                    true
+            );
+            if (!tradeEvent.callEvent()) {
+                break;
+            }
+            MerchantRecipe finalRecipe = tradeEvent.getTrade();
+            if (finalRecipe == null) {
+                break;
+            }
+            // Re-validate in case a listener mutated the trade in place or swapped the recipe object.
+            costs = resolveTradeIngredients(finalRecipe);
+            result = finalRecipe.getResult();
+            simulated = cloneStorageContents(inventory);
+            if (!consumeIngredients(simulated, costs)) {
+                if (traded == 0) {
+                    throw new LocalizedException("error.trade-missing-ingredients");
+                }
+                break;
+            }
+            if (!dropResult && result != null && !result.isEmpty() && !canFitItem(simulated, result)) {
+                if (traded == 0) {
+                    throw new LocalizedException("error.trade-inventory-full");
+                }
+                break;
+            }
+
             inventory.setStorageContents(simulated);
             if (result != null && !result.isEmpty()) {
                 if (dropResult) {
@@ -979,13 +1137,24 @@ public final class DummyActionService {
                 }
             }
 
-            // shortcut: pure Bukkit API avoids NMS version coupling; villager level-up and restock still follow vanilla AI.
-            recipe.setUses(recipe.getUses() + 1);
-            target.setRecipe(recipeIndex, recipe);
-            if (target instanceof Villager villager && recipe.getVillagerExperience() > 0) {
-                villager.setVillagerExperience(villager.getVillagerExperience() + recipe.getVillagerExperience());
+            // shortcut: pure Paper API keeps single-jar multi-version compatibility; fire PlayerTradeEvent and trigger vanilla level-up thresholds.
+            if (tradeEvent.willIncreaseTradeUses() && recipeIndex >= 0 && recipeIndex < target.getRecipeCount()) {
+                finalRecipe.setUses(finalRecipe.getUses() + 1);
+                target.setRecipe(recipeIndex, finalRecipe);
             }
-            if (recipe.hasExperienceReward()) {
+            if (target instanceof Villager villager && finalRecipe.getVillagerExperience() > 0) {
+                int newExp = villager.getVillagerExperience() + finalRecipe.getVillagerExperience();
+                villager.setVillagerExperience(newExp);
+                int level = villager.getVillagerLevel();
+                int levelsGained = 0;
+                while (level + levelsGained < 5 && newExp >= VILLAGER_LEVEL_XP_THRESHOLDS[level + levelsGained]) {
+                    levelsGained++;
+                }
+                if (levelsGained > 0) {
+                    villager.increaseLevel(levelsGained);
+                }
+            }
+            if (tradeEvent.isRewardingExp()) {
                 player.giveExp(3 + ThreadLocalRandom.current().nextInt(4));
             }
             traded++;
