@@ -45,7 +45,7 @@ Dummy 是一个面向高版本 Paper 服务端的假人插件，通过服务端�
 | --- | --- | --- |
 | `/dummy` | 显示插件帮助信息 | `dummy.command` |
 | `/dm` | `/dummy` 的别名 | `dummy.command` |
-| `/dummy spawn <name>` | 在当前位置召唤假人；控制台执行时在主世界出生点召唤 | `dummy.command.spawn` |
+| `/dummy spawn <name> [count]` | 在当前位置召唤单个或批量假人（自动命名为 `<name>_1`、`<name>_2`...，单次最多 `50` 个）；控制台执行时在主世界出生点召唤 | `dummy.command.spawn` |
 | `/dummy remove <name>` | 移除指定假人 | `dummy.command.remove` |
 | `/dummy remove all` | 移除自己可管理的全部假人 | `dummy.command.remove` |
 | `/dummy delete <name>` | 移除假人并删除保存数据 | `dummy.command.delete` |
@@ -68,7 +68,9 @@ Dummy 是一个面向高版本 Paper 服务端的假人插件，通过服务端�
 
 - `attack` 攻击当前锁定目标；没有锁定目标时攻击视线指向的可见实体，并受距离、冷却和视线遮挡限制；可用 `actions.attack.auto-target-nearest-visible` 开启最近可见实体 fallback
 - `chat <message>` 发送聊天消息
+- `clean [all|物品ID]` 清空并朝前方丢出假人主背包（0-35 格）内全部或指定物品，不丢弃装备和副手，支持 `repeat`
 - `command <command>` 以假人身份执行命令
+- `craft <产物物品ID> [amount|all] [drop]` 使用主背包材料合成指定物品；3×3 配方要求假人视线或 5 格内有工作台，支持 `drop` 与 `repeat`
 - `drop` 丢弃当前物品
 - `hold <0-8>` 切换快捷栏槽位
 - `jump` 跳跃
@@ -81,7 +83,11 @@ Dummy 是一个面向高版本 Paper 服务端的假人插件，通过服务端�
 - `move [speed|slow|walk|sprint]` 朝当前视线方向移动，速度范围为 `0` 到正常疾跑速度，默认正常行走速度，速度/缓慢药水会额外叠加
 - `place` 使用手持方块对视线内目标方块进行放置；优先主手，主手没有可放置方块时使用副手，不交换双手物品
 - `sneak [toggle|on|off]` 切换潜行状态
+- `sorting <物品ID|other>:<east|west|north|south|up|down> ...` 按规则将假人主背包内不同物品朝指定方向丢出，支持 `repeat` 自动分拣
+- `stonecutting <产物物品ID> [amount|all] [drop]` 在假人视线或 5 格内有切石机时批量切石，支持 `drop` 与 `repeat`
 - `swap` 交换主手和副手物品
+- `trade list` 查看假人视线指向或 5 格内最近村民/流浪商人的全部交易项及序号（1-based）
+- `trade [序号] [物品ID] [amount|all] [drop]` 参考 Carpet Org Addition 的交易习惯：序号从 `1` 开始，与视线指向或 5 格内最近的可见村民/流浪商人交易（默认序号 `1`、次数 `1`）；可指定物品 ID（如 `emerald`、`minecraft:enchanted_book`）锁定交易产物种类，带序号时还会校验产物是否一致；带 `drop` 时直接将交易产物朝前方丢出（方便漏斗/水流收集），支持 `repeat` 自动交易
 - `use` 按主手、副手顺序使用物品；每只手先尝试右键视线内 5 格范围的目标方块，再尝试普通物品使用，主手均未处理时才尝试副手。支持副手放置、斧头去皮、铲土、锄地和持续使用物品；方块交互被拒绝时不会改用另一只手绕过限制
 - `stop [action]` 停止全部动作或指定动作
 
@@ -93,6 +99,12 @@ Dummy 是一个面向高版本 Paper 服务端的假人插件，通过服务端�
 /dummy actions bot attack repeat interval:20 duration:1200
 /dummy actions bot use
 /dummy actions bot use repeat interval:20
+/dummy actions bot trade list
+/dummy actions bot trade 1
+/dummy actions bot trade 1 all drop
+/dummy actions bot trade emerald all drop
+/dummy actions bot trade 1 emerald repeat interval:20
+/dummy actions bot trade 1 drop repeat interval:20
 /dummy actions bot place
 /dummy actions bot place repeat interval:20
 /dummy actions bot look entity player repeat interval:1

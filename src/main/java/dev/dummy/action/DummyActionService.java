@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
 import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
@@ -19,13 +20,17 @@ import net.minecraft.world.InteractionResult;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
+import org.bukkit.Bukkit;
 import org.bukkit.FluidCollisionMode;
 import org.bukkit.GameMode;
 import org.bukkit.Location;
+import org.bukkit.Material;
+import org.bukkit.Sound;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.craftbukkit.block.CraftBlock;
 import org.bukkit.craftbukkit.entity.CraftPlayer;
+import org.bukkit.entity.AbstractVillager;
 import org.bukkit.entity.Boat;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.LivingEntity;
@@ -33,8 +38,17 @@ import org.bukkit.entity.Minecart;
 import org.bukkit.entity.Monster;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Vehicle;
+import org.bukkit.entity.Villager;
+import org.bukkit.entity.WanderingTrader;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.MerchantRecipe;
+import org.bukkit.inventory.PlayerInventory;
+import org.bukkit.inventory.Recipe;
+import org.bukkit.inventory.RecipeChoice;
+import org.bukkit.inventory.ShapedRecipe;
+import org.bukkit.inventory.ShapelessRecipe;
+import org.bukkit.inventory.StonecuttingRecipe;
 import org.bukkit.potion.PotionEffect;
 import org.bukkit.potion.PotionEffectType;
 import org.bukkit.scheduler.BukkitTask;
@@ -46,6 +60,7 @@ public final class DummyActionService {
     private static final double NORMAL_SPRINT_SPEED = 0.280D;
     private static final int NORMAL_JUMP_INTERVAL_TICKS = 12;
     private static final double ATTACK_RANGE = 4.0D;
+    private static final double TRADE_RANGE = 5.0D;
     private static final double LOOK_ENTITY_RANGE = 8.0D;
     private static final int LOCK_OBSCURED_TIMEOUT_TICKS = 40;
     private static final float LOOK_ENTITY_MAX_YAW_STEP = 18.0F;
@@ -253,7 +268,9 @@ public final class DummyActionService {
         switch (action) {
             case "attack" -> attack(player);
             case "chat" -> player.chat(join(args));
+            case "clean" -> clean(player, args);
             case "command" -> player.performCommand(stripSlash(join(args)));
+            case "craft" -> craft(player, args);
             case "drop" -> player.dropItem(true);
             case "hold" -> hold(player, args);
             case "jump" -> jump(player);
@@ -264,7 +281,10 @@ public final class DummyActionService {
             case "move" -> move(player, args);
             case "place" -> place(player);
             case "sneak" -> player.setSneaking(parseToggle(args, player.isSneaking()));
+            case "sorting" -> sorting(player, args);
+            case "stonecutting" -> stonecutting(player, args);
             case "swap" -> swapHands(player);
+            case "trade" -> trade(player, args);
             case "use" -> use(player);
             default -> throw new LocalizedException("error.unknown-action", action);
         }
@@ -510,11 +530,674 @@ public final class DummyActionService {
         dummyManager.markDirty(player.getName());
     }
 
+    private void clean(Player player, String[] args) {
+        if (args.length > 1) {
+            throw new LocalizedException("error.clean-arguments");
+        }
+        Material filter = null;
+        if (args.length == 1 && !args[0].equalsIgnoreCase("all")) {
+            filter = parseMaterial(args[0], "error.invalid-item");
+        }
+
+        PlayerInventory inventory = player.getInventory();
+        ItemStack[] contents = inventory.getStorageContents();
+        int dropped = 0;
+        for (int i = 0; i < contents.length; i++) {
+            ItemStack item = contents[i];
+            if (item == null || item.isEmpty()) {
+                continue;
+            }
+            if (filter != null && item.getType() != filter) {
+                continue;
+            }
+            contents[i] = null;
+            dropForward(player, item.clone());
+            dropped++;
+        }
+        if (dropped > 0) {
+            inventory.setStorageContents(contents);
+            player.swingMainHand();
+            dummyManager.markDirty(player.getName());
+        }
+    }
+
+    private void sorting(Player player, String[] args) {
+        if (args.length == 0) {
+            throw new LocalizedException("error.sorting-arguments");
+        }
+        Map<Material, Vector> rules = new LinkedHashMap<>();
+        Vector otherDirection = null;
+        for (String arg : args) {
+            int sep = arg.lastIndexOf(':');
+            if (sep <= 0 || sep == arg.length() - 1) {
+                throw new LocalizedException("error.sorting-arguments");
+            }
+            String key = arg.substring(0, sep);
+            Vector direction = parseCardinalDirection(arg.substring(sep + 1));
+            if (key.equalsIgnoreCase("other")) {
+                otherDirection = direction;
+            } else {
+                rules.put(parseMaterial(key, "error.invalid-item"), direction);
+            }
+        }
+
+        PlayerInventory inventory = player.getInventory();
+        ItemStack[] contents = inventory.getStorageContents();
+        int dropped = 0;
+        for (int i = 0; i < contents.length; i++) {
+            ItemStack item = contents[i];
+            if (item == null || item.isEmpty()) {
+                continue;
+            }
+            Vector direction = rules.getOrDefault(item.getType(), otherDirection);
+            if (direction == null) {
+                continue;
+            }
+            contents[i] = null;
+            dropInDirection(player, item.clone(), direction);
+            dropped++;
+        }
+        if (dropped > 0) {
+            inventory.setStorageContents(contents);
+            player.swingMainHand();
+            dummyManager.markDirty(player.getName());
+        }
+    }
+
+    private void craft(Player player, String[] args) {
+        RecipeRequest request = parseRecipeRequest(args, "error.craft-arguments");
+        List<Recipe> candidates = Bukkit.getRecipesFor(new ItemStack(request.result()));
+        List<CraftRecipeEntry> recipes = new ArrayList<>();
+        for (Recipe recipe : candidates) {
+            if (recipe instanceof ShapedRecipe shaped) {
+                boolean needsTable = isLargeShapedRecipe(shaped);
+                List<RecipeChoice> choices = shapedChoices(shaped);
+                if (!choices.isEmpty()) {
+                    recipes.add(new CraftRecipeEntry(shaped.getResult(), choices, needsTable));
+                }
+            } else if (recipe instanceof ShapelessRecipe shapeless) {
+                List<RecipeChoice> choices = shapeless.getChoiceList();
+                if (!choices.isEmpty()) {
+                    recipes.add(new CraftRecipeEntry(shapeless.getResult(), choices, choices.size() > 4));
+                }
+            }
+        }
+        if (recipes.isEmpty()) {
+            throw new LocalizedException("error.recipe-not-found", request.result().name().toLowerCase(Locale.ROOT));
+        }
+
+        boolean hasTable = hasNearbyBlock(player, Material.CRAFTING_TABLE, 5);
+        PlayerInventory inventory = player.getInventory();
+        int crafted = 0;
+        boolean skippedForTable = false;
+        while (crafted < request.maxCount()) {
+            CraftRecipeEntry matched = null;
+            ItemStack[] matchedContents = null;
+            for (CraftRecipeEntry entry : recipes) {
+                if (entry.needsTable() && !hasTable) {
+                    skippedForTable = true;
+                    continue;
+                }
+                ItemStack[] simulated = cloneStorageContents(inventory);
+                if (!consumeChoices(simulated, entry.choices())) {
+                    continue;
+                }
+                if (!request.dropResult() && !entry.result().isEmpty() && !canFitItem(simulated, entry.result())) {
+                    if (crafted == 0) {
+                        throw new LocalizedException("error.inventory-full");
+                    }
+                    matched = null;
+                    break;
+                }
+                matched = entry;
+                matchedContents = simulated;
+                break;
+            }
+            if (matched == null) {
+                if (crafted == 0) {
+                    if (skippedForTable) {
+                        throw new LocalizedException("error.craft-needs-table");
+                    }
+                    throw new LocalizedException("error.missing-ingredients");
+                }
+                break;
+            }
+            commitRecipeResult(player, inventory, matchedContents, matched.result(), request.dropResult());
+            crafted++;
+        }
+        if (crafted > 0) {
+            player.swingMainHand();
+            dummyManager.markDirty(player.getName());
+        }
+    }
+
+    private void stonecutting(Player player, String[] args) {
+        RecipeRequest request = parseRecipeRequest(args, "error.stonecutting-arguments");
+        if (!hasNearbyBlock(player, Material.STONECUTTER, 5)) {
+            throw new LocalizedException("error.stonecutting-needs-cutter");
+        }
+        List<StonecuttingRecipe> recipes = new ArrayList<>();
+        for (Recipe recipe : Bukkit.getRecipesFor(new ItemStack(request.result()))) {
+            if (recipe instanceof StonecuttingRecipe cutting && cutting.getInputChoice() != null) {
+                recipes.add(cutting);
+            }
+        }
+        if (recipes.isEmpty()) {
+            throw new LocalizedException("error.recipe-not-found", request.result().name().toLowerCase(Locale.ROOT));
+        }
+
+        PlayerInventory inventory = player.getInventory();
+        int crafted = 0;
+        while (crafted < request.maxCount()) {
+            StonecuttingRecipe matched = null;
+            ItemStack[] matchedContents = null;
+            for (StonecuttingRecipe entry : recipes) {
+                ItemStack[] simulated = cloneStorageContents(inventory);
+                if (!consumeChoices(simulated, List.of(entry.getInputChoice()))) {
+                    continue;
+                }
+                if (!request.dropResult() && !entry.getResult().isEmpty() && !canFitItem(simulated, entry.getResult())) {
+                    if (crafted == 0) {
+                        throw new LocalizedException("error.inventory-full");
+                    }
+                    matched = null;
+                    break;
+                }
+                matched = entry;
+                matchedContents = simulated;
+                break;
+            }
+            if (matched == null) {
+                if (crafted == 0) {
+                    throw new LocalizedException("error.missing-ingredients");
+                }
+                break;
+            }
+            commitRecipeResult(player, inventory, matchedContents, matched.getResult(), request.dropResult());
+            crafted++;
+        }
+        if (crafted > 0) {
+            player.swingMainHand();
+            player.getWorld().playSound(player.getLocation(), Sound.UI_STONECUTTER_TAKE_RESULT, 1.0F, 1.0F);
+            dummyManager.markDirty(player.getName());
+        }
+    }
+
+    private RecipeRequest parseRecipeRequest(String[] args, String usageErrorKey) {
+        Material result = null;
+        int maxCount = 1;
+        boolean amountSet = false;
+        boolean dropResult = false;
+        for (String arg : args) {
+            if (arg.equalsIgnoreCase("drop")) {
+                dropResult = true;
+            } else if (arg.equalsIgnoreCase("all")) {
+                if (amountSet) {
+                    throw new LocalizedException(usageErrorKey);
+                }
+                maxCount = Integer.MAX_VALUE;
+                amountSet = true;
+            } else if (isInteger(arg)) {
+                if (amountSet) {
+                    throw new LocalizedException(usageErrorKey);
+                }
+                maxCount = parsePositiveInt(arg);
+                amountSet = true;
+            } else if (result == null) {
+                result = parseMaterial(arg, "error.invalid-item");
+            } else {
+                throw new LocalizedException(usageErrorKey);
+            }
+        }
+        if (result == null) {
+            throw new LocalizedException(usageErrorKey);
+        }
+        return new RecipeRequest(result, maxCount, dropResult);
+    }
+
+    private boolean isLargeShapedRecipe(ShapedRecipe recipe) {
+        String[] shape = recipe.getShape();
+        if (shape.length > 2) {
+            return true;
+        }
+        for (String row : shape) {
+            if (row.length() > 2) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private List<RecipeChoice> shapedChoices(ShapedRecipe recipe) {
+        Map<Character, RecipeChoice> map = recipe.getChoiceMap();
+        List<RecipeChoice> choices = new ArrayList<>();
+        for (String row : recipe.getShape()) {
+            for (int i = 0; i < row.length(); i++) {
+                RecipeChoice choice = map.get(row.charAt(i));
+                if (choice != null) {
+                    choices.add(choice);
+                }
+            }
+        }
+        return choices;
+    }
+
+    private boolean consumeChoices(ItemStack[] contents, List<RecipeChoice> choices) {
+        for (RecipeChoice choice : choices) {
+            if (choice == null) {
+                continue;
+            }
+            boolean consumed = false;
+            for (int i = 0; i < contents.length; i++) {
+                ItemStack slot = contents[i];
+                if (slot == null || slot.isEmpty() || !choice.test(slot)) {
+                    continue;
+                }
+                int left = slot.getAmount() - 1;
+                contents[i] = left <= 0 ? null : slot.asQuantity(left);
+                consumed = true;
+                break;
+            }
+            if (!consumed) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void commitRecipeResult(Player player, PlayerInventory inventory, ItemStack[] contents, ItemStack result, boolean dropResult) {
+        inventory.setStorageContents(contents);
+        if (result == null || result.isEmpty()) {
+            return;
+        }
+        if (dropResult) {
+            dropForward(player, result.clone());
+            return;
+        }
+        Map<Integer, ItemStack> overflow = inventory.addItem(result.clone());
+        for (ItemStack leftover : overflow.values()) {
+            player.getWorld().dropItemNaturally(player.getLocation(), leftover);
+        }
+    }
+
+    private boolean hasNearbyBlock(Player player, Material material, int radius) {
+        Block target = player.getTargetBlockExact(radius, FluidCollisionMode.NEVER);
+        if (target != null && target.getType() == material) {
+            return true;
+        }
+        Location loc = player.getLocation();
+        int bx = loc.getBlockX();
+        int by = loc.getBlockY();
+        int bz = loc.getBlockZ();
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dy = -radius; dy <= radius; dy++) {
+                for (int dz = -radius; dz <= radius; dz++) {
+                    if (loc.getWorld().getBlockAt(bx + dx, by + dy, bz + dz).getType() == material) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private Vector parseCardinalDirection(String raw) {
+        return switch (raw.toLowerCase(Locale.ROOT)) {
+            case "east" -> new Vector(0.3D, 0.05D, 0.0D);
+            case "west" -> new Vector(-0.3D, 0.05D, 0.0D);
+            case "south" -> new Vector(0.0D, 0.05D, 0.3D);
+            case "north" -> new Vector(0.0D, 0.05D, -0.3D);
+            case "up" -> new Vector(0.0D, 0.3D, 0.0D);
+            case "down" -> new Vector(0.0D, -0.2D, 0.0D);
+            default -> throw new LocalizedException("error.sorting-arguments");
+        };
+    }
+
+    private void dropInDirection(Player player, ItemStack item, Vector velocity) {
+        Location dropLocation = player.getEyeLocation().subtract(0.0D, 0.3D, 0.0D);
+        player.getWorld().dropItem(dropLocation, item, dropped -> {
+            dropped.setVelocity(velocity.clone());
+            dropped.setPickupDelay(40);
+            dropped.setThrower(player.getUniqueId());
+        });
+    }
+
+    private Material parseMaterial(String raw, String errorKey) {
+        Material material = Material.matchMaterial(raw);
+        if (material == null || material.isAir()) {
+            throw new LocalizedException(errorKey, raw);
+        }
+        return material;
+    }
+
     private void swapHands(Player player) {
         ItemStack main = player.getInventory().getItemInMainHand();
         ItemStack offhand = player.getInventory().getItemInOffHand();
         player.getInventory().setItemInMainHand(offhand);
         player.getInventory().setItemInOffHand(main);
+    }
+
+    private void trade(Player player, String[] args) {
+        boolean dropResult = false;
+        Integer recipeSlot = null;
+        Material lockedMaterial = null;
+        int maxTrades = 1;
+        boolean amountSet = false;
+
+        for (String arg : args) {
+            if (arg.equalsIgnoreCase("drop")) {
+                dropResult = true;
+            } else if (arg.equalsIgnoreCase("all")) {
+                if (amountSet) {
+                    throw new LocalizedException("error.trade-arguments");
+                }
+                maxTrades = Integer.MAX_VALUE;
+                amountSet = true;
+            } else if (isInteger(arg)) {
+                int value = parsePositiveInt(arg);
+                if (recipeSlot == null && lockedMaterial == null && !amountSet) {
+                    recipeSlot = value;
+                } else if (!amountSet) {
+                    maxTrades = value;
+                    amountSet = true;
+                } else {
+                    throw new LocalizedException("error.trade-arguments");
+                }
+            } else if (lockedMaterial == null) {
+                lockedMaterial = parseTradeMaterial(arg);
+            } else {
+                throw new LocalizedException("error.trade-arguments");
+            }
+        }
+
+        AbstractVillager target = resolveTradeTarget(player);
+        if (target == null) {
+            throw new LocalizedException("error.no-trade-target");
+        }
+        int recipeCount = target.getRecipeCount();
+        if (recipeCount == 0) {
+            throw new LocalizedException("error.no-trade-recipes");
+        }
+
+        int recipeIndex = resolveRecipeIndex(target, recipeSlot, lockedMaterial);
+        PlayerInventory inventory = player.getInventory();
+        int traded = 0;
+        while (traded < maxTrades) {
+            if (recipeSlot == null && lockedMaterial != null) {
+                MerchantRecipe current = target.getRecipe(recipeIndex);
+                if (current.getUses() >= current.getMaxUses()) {
+                    int next = findAvailableRecipeByMaterial(target, lockedMaterial);
+                    if (next < 0) {
+                        if (traded == 0) {
+                            throw new LocalizedException("error.trade-exhausted");
+                        }
+                        break;
+                    }
+                    recipeIndex = next;
+                }
+            }
+
+            MerchantRecipe recipe = target.getRecipe(recipeIndex);
+            if (lockedMaterial != null && (recipe.getResult() == null || recipe.getResult().getType() != lockedMaterial)) {
+                if (traded == 0) {
+                    throw new LocalizedException("error.trade-item-mismatch", lockedMaterial.name().toLowerCase(Locale.ROOT));
+                }
+                break;
+            }
+            if (recipe.getUses() >= recipe.getMaxUses()) {
+                if (traded == 0) {
+                    throw new LocalizedException("error.trade-exhausted");
+                }
+                break;
+            }
+
+            List<ItemStack> costs = resolveTradeIngredients(recipe);
+            ItemStack result = recipe.getResult();
+            ItemStack[] simulated = cloneStorageContents(inventory);
+            if (!consumeIngredients(simulated, costs)) {
+                if (traded == 0) {
+                    throw new LocalizedException("error.trade-missing-ingredients");
+                }
+                break;
+            }
+            if (!dropResult && result != null && !result.isEmpty() && !canFitItem(simulated, result)) {
+                if (traded == 0) {
+                    throw new LocalizedException("error.trade-inventory-full");
+                }
+                break;
+            }
+
+            inventory.setStorageContents(simulated);
+            if (result != null && !result.isEmpty()) {
+                if (dropResult) {
+                    dropForward(player, result.clone());
+                } else {
+                    Map<Integer, ItemStack> overflow = inventory.addItem(result.clone());
+                    for (ItemStack leftover : overflow.values()) {
+                        player.getWorld().dropItemNaturally(player.getLocation(), leftover);
+                    }
+                }
+            }
+
+            // shortcut: pure Bukkit API avoids NMS version coupling; villager level-up and restock still follow vanilla AI.
+            recipe.setUses(recipe.getUses() + 1);
+            target.setRecipe(recipeIndex, recipe);
+            if (target instanceof Villager villager && recipe.getVillagerExperience() > 0) {
+                villager.setVillagerExperience(villager.getVillagerExperience() + recipe.getVillagerExperience());
+            }
+            if (recipe.hasExperienceReward()) {
+                player.giveExp(3 + ThreadLocalRandom.current().nextInt(4));
+            }
+            traded++;
+        }
+
+        if (traded > 0) {
+            lookAtEntity(player, target, false);
+            player.swingMainHand();
+            Sound tradeSound = target instanceof WanderingTrader
+                    ? Sound.ENTITY_WANDERING_TRADER_YES
+                    : Sound.ENTITY_VILLAGER_YES;
+            player.getWorld().playSound(target.getLocation(), tradeSound, 1.0F, 1.0F);
+            dummyManager.markDirty(player.getName());
+        }
+    }
+
+    private int resolveRecipeIndex(AbstractVillager target, Integer recipeSlot, Material lockedMaterial) {
+        int recipeCount = target.getRecipeCount();
+        if (recipeSlot != null) {
+            if (recipeSlot > recipeCount) {
+                throw new LocalizedException("error.trade-index-range", recipeCount);
+            }
+            int index = recipeSlot - 1;
+            if (lockedMaterial != null) {
+                ItemStack result = target.getRecipe(index).getResult();
+                if (result == null || result.getType() != lockedMaterial) {
+                    throw new LocalizedException("error.trade-item-mismatch", lockedMaterial.name().toLowerCase(Locale.ROOT));
+                }
+            }
+            return index;
+        }
+        if (lockedMaterial != null) {
+            int available = findAvailableRecipeByMaterial(target, lockedMaterial);
+            if (available >= 0) {
+                return available;
+            }
+            for (int i = 0; i < recipeCount; i++) {
+                ItemStack result = target.getRecipe(i).getResult();
+                if (result != null && result.getType() == lockedMaterial) {
+                    throw new LocalizedException("error.trade-exhausted");
+                }
+            }
+            throw new LocalizedException("error.trade-item-not-found", lockedMaterial.name().toLowerCase(Locale.ROOT));
+        }
+        return 0;
+    }
+
+    private int findAvailableRecipeByMaterial(AbstractVillager target, Material lockedMaterial) {
+        for (int i = 0; i < target.getRecipeCount(); i++) {
+            MerchantRecipe recipe = target.getRecipe(i);
+            ItemStack result = recipe.getResult();
+            if (result != null && result.getType() == lockedMaterial && recipe.getUses() < recipe.getMaxUses()) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private Material parseTradeMaterial(String raw) {
+        return parseMaterial(raw, "error.trade-invalid-item");
+    }
+
+    private boolean isInteger(String raw) {
+        try {
+            Integer.parseInt(raw);
+            return true;
+        } catch (NumberFormatException ignored) {
+            return false;
+        }
+    }
+
+    public List<String> describeTrades(DummyInstance dummy) {
+        Player player = dummy.player();
+        AbstractVillager target = resolveTradeTarget(player);
+        if (target == null) {
+            throw new LocalizedException("error.no-trade-target");
+        }
+        int recipeCount = target.getRecipeCount();
+        if (recipeCount == 0) {
+            throw new LocalizedException("error.no-trade-recipes");
+        }
+        List<String> lines = new ArrayList<>(recipeCount);
+        for (int i = 0; i < recipeCount; i++) {
+            MerchantRecipe recipe = target.getRecipe(i);
+            List<ItemStack> costs = resolveTradeIngredients(recipe);
+            String costText = costs.stream()
+                    .map(DummyActionService::formatItem)
+                    .reduce((a, b) -> a + " + " + b)
+                    .orElse("-");
+            String resultText = formatItem(recipe.getResult());
+            String status = recipe.getUses() >= recipe.getMaxUses() ? " [LOCKED]" : "";
+            lines.add("#" + (i + 1) + ": " + costText + " -> " + resultText
+                    + " (" + recipe.getUses() + "/" + recipe.getMaxUses() + ")" + status);
+        }
+        return lines;
+    }
+
+    private static String formatItem(ItemStack item) {
+        if (item == null || item.isEmpty()) {
+            return "AIR";
+        }
+        return item.getType().name() + " x" + item.getAmount();
+    }
+
+    private void dropForward(Player player, ItemStack item) {
+        Vector direction = player.getLocation().getDirection();
+        Vector velocity = direction.lengthSquared() == 0.0D
+                ? new Vector(0.0D, 0.0D, 0.0D)
+                : direction.normalize().multiply(0.3D);
+        dropInDirection(player, item, velocity);
+    }
+
+    private AbstractVillager resolveTradeTarget(Player player) {
+        Entity looked = player.getTargetEntity((int) Math.ceil(TRADE_RANGE), false);
+        if (looked instanceof AbstractVillager villager && isTradeCandidate(player, villager)) {
+            return villager;
+        }
+        return player.getNearbyEntities(TRADE_RANGE, TRADE_RANGE, TRADE_RANGE)
+                .stream()
+                .filter(AbstractVillager.class::isInstance)
+                .map(AbstractVillager.class::cast)
+                .filter(villager -> isTradeCandidate(player, villager))
+                .min((left, right) -> Double.compare(
+                        left.getLocation().distanceSquared(player.getLocation()),
+                        right.getLocation().distanceSquared(player.getLocation())
+                ))
+                .orElse(null);
+    }
+
+    private boolean isTradeCandidate(Player player, AbstractVillager villager) {
+        return villager.isValid()
+                && !villager.isDead()
+                && villager.getWorld().equals(player.getWorld())
+                && villager.getLocation().distanceSquared(player.getLocation()) <= TRADE_RANGE * TRADE_RANGE
+                && player.hasLineOfSight(villager);
+    }
+
+    private List<ItemStack> resolveTradeIngredients(MerchantRecipe recipe) {
+        List<ItemStack> raw = recipe.getIngredients();
+        List<ItemStack> costs = new ArrayList<>(2);
+        ItemStack first = recipe.getAdjustedIngredient1();
+        if ((first == null || first.isEmpty()) && !raw.isEmpty()) {
+            first = raw.get(0);
+        }
+        if (first != null && !first.isEmpty()) {
+            costs.add(first.clone());
+        }
+        if (raw.size() > 1) {
+            ItemStack second = raw.get(1);
+            if (second != null && !second.isEmpty()) {
+                costs.add(second.clone());
+            }
+        }
+        return costs;
+    }
+
+    private ItemStack[] cloneStorageContents(PlayerInventory inventory) {
+        ItemStack[] contents = inventory.getStorageContents();
+        ItemStack[] copy = new ItemStack[contents.length];
+        for (int i = 0; i < contents.length; i++) {
+            copy[i] = contents[i] == null ? null : contents[i].clone();
+        }
+        return copy;
+    }
+
+    private boolean consumeIngredients(ItemStack[] contents, List<ItemStack> costs) {
+        for (ItemStack cost : costs) {
+            int remaining = cost.getAmount();
+            for (int i = 0; i < contents.length && remaining > 0; i++) {
+                ItemStack slot = contents[i];
+                if (slot == null || slot.isEmpty() || !slot.isSimilar(cost)) {
+                    continue;
+                }
+                int take = Math.min(remaining, slot.getAmount());
+                int left = slot.getAmount() - take;
+                contents[i] = left <= 0 ? null : slot.asQuantity(left);
+                remaining -= take;
+            }
+            if (remaining > 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean canFitItem(ItemStack[] contents, ItemStack item) {
+        int remaining = item.getAmount();
+        int maxStack = Math.max(1, item.getMaxStackSize());
+        for (ItemStack slot : contents) {
+            if (remaining <= 0) {
+                return true;
+            }
+            if (slot == null || slot.isEmpty()) {
+                remaining -= maxStack;
+            } else if (slot.isSimilar(item) && slot.getAmount() < maxStack) {
+                remaining -= (maxStack - slot.getAmount());
+            }
+        }
+        return remaining <= 0;
+    }
+
+    private int parsePositiveInt(String raw) {
+        int value;
+        try {
+            value = Integer.parseInt(raw);
+        } catch (NumberFormatException ignored) {
+            throw new LocalizedException("error.invalid-number", raw);
+        }
+        if (value <= 0) {
+            throw new LocalizedException("error.invalid-number", raw);
+        }
+        return value;
     }
 
     private void use(Player player) {
@@ -971,6 +1654,12 @@ public final class DummyActionService {
         private static TargetResolution waiting() {
             return new TargetResolution(null, true);
         }
+    }
+
+    private record RecipeRequest(Material result, int maxCount, boolean dropResult) {
+    }
+
+    private record CraftRecipeEntry(ItemStack result, List<RecipeChoice> choices, boolean needsTable) {
     }
 
     private enum LookTargetType {
