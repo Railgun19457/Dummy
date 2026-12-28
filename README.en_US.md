@@ -27,6 +27,7 @@ Dummy is a fake player plugin for modern Paper servers. It creates real server-s
 | Java | 21+ |
 | Server | Paper |
 | Verified Paper versions | 1.21.11, 26.1.2, 26.2, 26.3 |
+| Signature-checked Paper versions | 26.4 / 26.4.1 (matches 26.3 signatures; reuses the same compat layer) |
 
 ## Installation
 
