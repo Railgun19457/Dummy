@@ -34,10 +34,12 @@ public final class DummyCommand implements BasicCommand {
             "invulnerable", "collision", "physics", "spawning", "chunk-loader", "show-in-tab"
     );
     private static final List<String> CHUNK_RADIUS_SUGGESTIONS = List.of("0", "1", "2", "4", "8", "16", "32");
+    private static final List<String> BATCH_SPAWN_SUGGESTIONS = List.of("2", "5", "10", "20");
+    private static final int MAX_BATCH_SPAWN = 50;
     private static final List<String> ACTIONS = List.of(
-            "attack", "chat", "command", "drop", "hold", "jump", "look", "lookat", "mine", "mount", "move", "place", "sneak", "swap", "use", "stop"
+            "attack", "chat", "clean", "command", "craft", "drop", "hold", "jump", "look", "lookat", "mine", "mount", "move", "place", "sneak", "sorting", "stonecutting", "swap", "trade", "use", "stop"
     );
-    private static final List<String> MODE_ACTIONS = List.of("attack", "drop", "jump", "look", "mine", "move", "place", "use");
+    private static final List<String> MODE_ACTIONS = List.of("attack", "clean", "craft", "drop", "jump", "look", "mine", "move", "place", "sorting", "stonecutting", "trade", "use");
     private static final List<String> TOGGLE_ACTIONS = List.of("sneak");
     private static final List<String> LOOK_ARGS = List.of("direction", "entity", "angle");
     private static final List<String> LOOK_DIRECTIONS = List.of("east", "west", "north", "south");
@@ -118,6 +120,9 @@ public final class DummyCommand implements BasicCommand {
         if (args.length == 2 && needsDummyName(args[0])) {
             return filter(dummyManager.names(source.getSender()), args[1]);
         }
+        if (args.length == 3 && args[0].equalsIgnoreCase("spawn")) {
+            return filter(BATCH_SPAWN_SUGGESTIONS, args[2]);
+        }
         if (args.length == 3 && args[0].equalsIgnoreCase("config")) {
             return filter(CONFIG_KEYS, args[2]);
         }
@@ -156,7 +161,7 @@ public final class DummyCommand implements BasicCommand {
 
     private void spawn(CommandSender sender, String[] args) {
         requirePermission(sender, "dummy.command.spawn");
-        if (args.length != 2) {
+        if (args.length != 2 && args.length != 3) {
             message(sender, "usage.spawn", NamedTextColor.YELLOW);
             return;
         }
@@ -170,8 +175,64 @@ public final class DummyCommand implements BasicCommand {
             location = dummyManager.defaultSpawnLocation();
             skin = DummySkin.NONE;
         }
-        DummyInstance dummy = dummyManager.spawn(sender, args[1], location, skin);
-        message(sender, "command.spawn-success", NamedTextColor.GREEN, dummy.name());
+        if (args.length == 2) {
+            DummyInstance dummy = dummyManager.spawn(sender, args[1], location, skin);
+            message(sender, "command.spawn-success", NamedTextColor.GREEN, dummy.name());
+            return;
+        }
+
+        int count = parseInteger(args[2]);
+        if (count <= 0) {
+            throw new LocalizedException("error.invalid-number", args[2]);
+        }
+        if (count > MAX_BATCH_SPAWN) {
+            throw new LocalizedException("error.spawn-batch-limit", MAX_BATCH_SPAWN);
+        }
+
+        String prefix = args[1];
+        List<String> spawned = new ArrayList<>(count);
+        int index = 1;
+        int attempts = 0;
+        int maxAttempts = count + 200;
+        while (spawned.size() < count && attempts < maxAttempts) {
+            attempts++;
+            String candidate = buildIndexedName(prefix, index++);
+            if (dummyManager.get(candidate) != null || plugin.getServer().getPlayerExact(candidate) != null) {
+                continue;
+            }
+            try {
+                DummyInstance dummy = dummyManager.spawn(sender, candidate, location, skin);
+                spawned.add(dummy.name());
+            } catch (LocalizedException ex) {
+                if (ex.key().equals("error.server-limit-reached") || ex.key().equals("error.player-limit-reached")) {
+                    if (spawned.isEmpty()) {
+                        throw ex;
+                    }
+                    message(sender, ex.key(), NamedTextColor.YELLOW, ex.args());
+                    break;
+                }
+                if (ex.key().equals("error.dummy-exists")
+                        || ex.key().equals("error.real-player-online")
+                        || ex.key().equals("error.not-dummy-owner")) {
+                    continue;
+                }
+                throw ex;
+            }
+        }
+        if (spawned.isEmpty()) {
+            throw new LocalizedException("error.spawn-batch-empty", prefix);
+        }
+        message(sender, "command.spawn-batch-success", NamedTextColor.GREEN, spawned.size(), String.join(", ", spawned));
+    }
+
+    private String buildIndexedName(String prefix, int index) {
+        String suffix = "_" + index;
+        int maxPrefixLength = 16 - suffix.length();
+        if (maxPrefixLength <= 0) {
+            throw new LocalizedException("error.invalid-name");
+        }
+        String trimmed = prefix.length() > maxPrefixLength ? prefix.substring(0, maxPrefixLength) : prefix;
+        return trimmed + suffix;
     }
 
     private void remove(CommandSender sender, String[] args) {
@@ -388,6 +449,14 @@ public final class DummyCommand implements BasicCommand {
             message(sender, "command.actions-stopped", NamedTextColor.GREEN, stopped);
             return;
         }
+        if (action.equals("trade") && args.length == 4 && args[3].equalsIgnoreCase("list")) {
+            List<String> trades = actionService.describeTrades(dummy);
+            message(sender, "command.trade-list-header", NamedTextColor.GREEN, dummy.name(), trades.size());
+            for (String line : trades) {
+                sender.sendMessage(Component.text("  " + line, NamedTextColor.GRAY));
+            }
+            return;
+        }
 
         ActionRequest request = parseActionRequest(action, DummyActionService.tail(args, 3));
         actionService.run(dummy, action, request.args(), request.repeat(), request.interval(), request.duration());
@@ -454,6 +523,31 @@ public final class DummyCommand implements BasicCommand {
         int repeatIndex = modeIndex(args, 3, "repeat");
         if (repeatIndex >= 3) {
             return repeatOptionSuggestions(args, repeatIndex);
+        }
+        if (action.equals("craft") || action.equals("stonecutting")) {
+            if (args.length == 5) {
+                return filter(List.of("1", "16", "64", "all", "drop", "repeat"), args[4]);
+            }
+            if (args.length == 6 && !args[4].equalsIgnoreCase("drop")) {
+                return filter(List.of("drop", "repeat"), args[5]);
+            }
+        }
+        if (action.equals("sorting")) {
+            return filter(List.of("other:north", "other:south", "other:east", "other:west", "repeat"), args[args.length - 1]);
+        }
+        if (action.equals("trade")) {
+            if (args[3].equalsIgnoreCase("list")) {
+                return List.of();
+            }
+            if (args.length == 5) {
+                return filter(List.of("1", "16", "64", "all", "drop", "repeat", "emerald", "enchanted_book"), args[4]);
+            }
+            if (args.length == 6 && !args[4].equalsIgnoreCase("drop")) {
+                return filter(List.of("1", "16", "64", "all", "drop", "repeat"), args[5]);
+            }
+            if (args.length == 7 && !args[5].equalsIgnoreCase("drop")) {
+                return filter(List.of("drop", "repeat"), args[6]);
+            }
         }
         if (supportsMode(action)) {
             return filter(List.of("repeat"), args[args.length - 1]);
@@ -613,6 +707,21 @@ public final class DummyCommand implements BasicCommand {
         }
         if (action.equals("move")) {
             return List.of("slow", "walk", "sprint");
+        }
+        if (action.equals("clean")) {
+            return List.of("all", "cobblestone", "rotten_flesh", "dirt");
+        }
+        if (action.equals("craft")) {
+            return List.of("oak_planks", "stick", "iron_block", "gold_block", "dried_kelp_block");
+        }
+        if (action.equals("sorting")) {
+            return List.of("diamond:east", "emerald:west", "other:north");
+        }
+        if (action.equals("stonecutting")) {
+            return List.of("stone_bricks", "stone_brick_stairs", "stone_brick_slab", "chiseled_stone_bricks");
+        }
+        if (action.equals("trade")) {
+            return List.of("list", "1", "2", "3", "4", "5", "6", "emerald", "enchanted_book", "diamond");
         }
         return List.of();
     }
